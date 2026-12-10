@@ -119,3 +119,38 @@ def test_compile_empty_groups_and_failure() -> None:
             "default": {"decision": "APPROVE", "reason": "NONE"},
             "rules": [{"id": "R1", "priority": 1, "enabled": True, "text": "nonsense gibberish"}],
         })
+
+
+def test_compile_inner_threshold_features_and_two_sentence_outcomes() -> None:
+    r_dev = compile_rule_deterministic(
+        "R-DEV-BIG",
+        10,
+        True,
+        "The number of earlier transfers or MFS cash-outs of the same device whose amount is at least 10000 in the 60 minutes before this event is 2 or more. Decline it as account takeover, and don't check any further rules.",
+    )
+    assert r_dev.when == {"fact": "f.dev_big_60m", "op": "gte", "value": 2}
+    assert r_dev.then.decision == "DECLINE"
+    assert r_dev.then.reason == "ACCOUNT_TAKEOVER"
+    assert r_dev.stop is True
+
+    r_card = compile_rule_deterministic(
+        "R-SMALL-CARD",
+        20,
+        True,
+        "If the number of earlier card payments of the same card whose amount is at most 100 in the 10 minutes before this event is at least 3. When that happens, hold it for the analysts as card testing, and keep checking the rest.",
+    )
+    assert r_card.when == {"fact": "f.small_card_10m", "op": "gte", "value": 3}
+    assert r_card.then.decision == "HOLD"
+    assert r_card.then.reason == "CARD_TESTING"
+    assert r_card.stop is False
+
+    r_lead_period = compile_rule_deterministic(
+        "R-LEAD-PERIOD",
+        30,
+        True,
+        "Hold it for the analysts as mule activity. If the amount is 25000 Taka or more, keep checking the rest.",
+    )
+    assert r_lead_period.when == {"fact": "event.amount", "op": "gte", "value": 25000}
+    assert r_lead_period.then.decision == "HOLD"
+    assert r_lead_period.then.reason == "MULE_ACTIVITY"
+    assert r_lead_period.stop is False

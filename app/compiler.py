@@ -210,26 +210,36 @@ def _extract_outcome_and_condition(raw_text: str) -> tuple[str, CompiledOutcome,
         cond_masked = cond_masked[: then_match.start()].strip()
         cond_masked = re.sub(r"^(?:if|when)\s+", "", cond_masked, flags=re.I).strip()
     else:
-        # Case 2: "<outcome> when/if <cond>" at start
+        # Case 2: "<outcome> when/if <cond>" (comma or period separated) at start
         lead_match = re.match(
-            r"^(?:(?:approve|hold|decline)\b[^.]*?)\s+(?:when|if)\s+(.+)$",
+            r"^(?:(?:approve|hold|decline)\b[^.]*?)(?:\s+|\.\s*)(?:when|if)\s+(.+)$",
             cond_masked,
             flags=re.I | re.S,
         )
         if lead_match:
             cond_masked = lead_match.group(1).strip()
         else:
-            # Case 3: "If/When <cond>, (approve|hold|decline) ..."
-            tail_match = re.search(
-                r",\s*(?:approve|hold|decline)\s+(?:it\b)?.*$",
+            # Case 3: "<cond>. [When that happens / If so / Then,] (approve|hold|decline) ..."
+            sent_tail_match = re.search(
+                r"\.\s*(?:(?:when\s+that\s+happens|if\s+that\s+happens|if\s+all\s+of\s+(?:those|that)\s+(?:hold|match|apply)|if\s+so|once\s+(?:that|it)\s+matches|then)\s*,?\s*)?(?:approve|hold|decline)\b.*$",
                 cond_masked,
-                flags=re.I,
+                flags=re.I | re.S,
             )
-            if tail_match:
-                cond_masked = cond_masked[: tail_match.start()].strip()
+            if sent_tail_match:
+                cond_masked = cond_masked[: sent_tail_match.start()].strip()
                 cond_masked = re.sub(r"^(?:if|when)\s+", "", cond_masked, flags=re.I).strip()
             else:
-                raise CompilationError("Could not separate condition from outcome")
+                # Case 4: "If/When <cond>, (approve|hold|decline) ..."
+                tail_match = re.search(
+                    r",\s*(?:approve|hold|decline)\s+(?:it\b)?.*$",
+                    cond_masked,
+                    flags=re.I,
+                )
+                if tail_match:
+                    cond_masked = cond_masked[: tail_match.start()].strip()
+                    cond_masked = re.sub(r"^(?:if|when)\s+", "", cond_masked, flags=re.I).strip()
+                else:
+                    raise CompilationError("Could not separate condition from outcome")
 
     cond_masked = cond_masked.rstrip(".").strip()
     cond_text = _unmask(cond_masked, literals)
@@ -279,23 +289,32 @@ def _split_top_level(text: str, sep_pattern: str) -> list[str]:
     return [p for p in parts if p]
 
 
+_NON_LOGICAL_PHRASES = (
+    (r"\bmissing\s+or\s+null\b", "missing_OR_null", "missing or null"),
+    (r"\bor\s+more\b", "_OR_more", "or more"),
+    (r"\bor\s+less\b", "_OR_less", "or less"),
+    (r"\band\s+not\s+", "_AND_not ", "and not "),
+    (r"\btransfers?\s+or\s+mfs\s+cash-?outs?\b", "transfers_OR_cashouts", "transfers or MFS cash-outs"),
+    (r"\btransfers?\s+or\s+logins?\b", "transfers_OR_logins", "transfers or logins"),
+    (r"\blogins?\s+or\s+transfers?\b", "logins_OR_transfers", "logins or transfers"),
+    (r"\bcard\s+payments?\s+or\s+bill\s+payments?\b", "cards_OR_bills", "card payments or bill payments"),
+    (r"\bcity\s+or\s+district\b", "city_OR_district", "city or district"),
+)
+
+
 def _protect_non_logical_phrases(masked: str) -> str:
     """Protect 'or' / 'and' inside known non-boolean phrases before splitting."""
-    # Protect 'missing or null', 'X or more', 'X or less'
-    s = re.sub(r"\bmissing\s+or\s+null\b", "missing_OR_null", masked, flags=re.I)
-    s = re.sub(r"\bor\s+more\b", "_OR_more", s, flags=re.I)
-    s = re.sub(r"\bor\s+less\b", "_OR_less", s, flags=re.I)
-    s = re.sub(r"\band\s+not\s+", "_AND_not ", s, flags=re.I)
+    s = masked
+    for pat, token, _ in _NON_LOGICAL_PHRASES:
+        s = re.sub(pat, token, s, flags=re.I)
     return s
 
 
 def _unprotect_phrases(text: str) -> str:
-    return (
-        text.replace("missing_OR_null", "missing or null")
-        .replace("_OR_more", "or more")
-        .replace("_OR_less", "or less")
-        .replace("_AND_not ", "and not ")
-    )
+    s = text
+    for _, token, replacement in _NON_LOGICAL_PHRASES:
+        s = s.replace(token, replacement)
+    return s
 
 
 def _is_bare_list_continuation(prefix: str, rest: str) -> bool:
@@ -949,44 +968,32 @@ def _parse_leaf(leaf_text: str) -> dict[str, Any]:
         return {"fact": _match_fact_keyword(subj), "op": op, "value": vals_list}
 
     # 5. Numeric boundaries (gte, lte, gt, lt)
+    # Pick the rightmost outer comparison so inner filter clauses like
+    # "whose amount is at least 10000" (f.dev_big_60m) or "at most 100" (f.small_card_10m)
+    # remain intact inside the fact subject.
     unit = r"(?:\s*(?:taka|minutes?|mins?|days?|times?|hours?|%|percent))?"
     ago = r"(?:\s*ago)?"
-
-    m_lte = re.search(rf"(?:(?:is|was)\s+)?(?:no\s+more\s+than|at\s+most)\s+(-?\d+){unit}{ago}(?:\s+before\b.*)?", s, re.I)
-    if m_lte:
-        val = int(m_lte.group(1))
-        subj = s[: m_lte.start()] + " " + s[m_lte.end() :]
-        return {"fact": _match_fact_keyword(subj), "op": "lte", "value": val}
-
-    m_lte2 = re.search(rf"(-?\d+){unit}{ago}\s+or\s+less\b", s, re.I)
-    if m_lte2:
-        val = int(m_lte2.group(1))
-        subj = s[: m_lte2.start()] + " " + s[m_lte2.end() :]
-        return {"fact": _match_fact_keyword(subj), "op": "lte", "value": val}
-
-    m_gte = re.search(rf"(?:(?:is|was)\s+)?at\s+least\s+(-?\d+){unit}", s, re.I)
-    if m_gte:
-        val = int(m_gte.group(1))
-        subj = s[: m_gte.start()] + " " + s[m_gte.end() :]
-        return {"fact": _match_fact_keyword(subj), "op": "gte", "value": val}
-
-    m_gte2 = re.search(rf"(-?\d+){unit}\s+or\s+more\b", s, re.I)
-    if m_gte2:
-        val = int(m_gte2.group(1))
-        subj = s[: m_gte2.start()] + " " + s[m_gte2.end() :]
-        return {"fact": _match_fact_keyword(subj), "op": "gte", "value": val}
-
-    m_gt = re.search(rf"\bmore\s+than\s+(-?\d+){unit}", s, re.I)
-    if m_gt:
-        val = int(m_gt.group(1))
-        subj = s[: m_gt.start()] + " " + s[m_gt.end() :]
-        return {"fact": _match_fact_keyword(subj), "op": "gt", "value": val}
-
-    m_lt = re.search(rf"\bless\s+than\s+(-?\d+){unit}", s, re.I)
-    if m_lt:
-        val = int(m_lt.group(1))
-        subj = s[: m_lt.start()] + " " + s[m_lt.end() :]
-        return {"fact": _match_fact_keyword(subj), "op": "lt", "value": val}
+    boundary_specs = [
+        ("lte", rf"(?:(?:is|was)\s+)?(?:no\s+more\s+than|at\s+most)\s+(-?\d+){unit}{ago}(?:\s+before\b.*)?"),
+        ("lte", rf"(-?\d+){unit}{ago}\s+or\s+less\b"),
+        ("gte", rf"(?:(?:is|was)\s+)?at\s+least\s+(-?\d+){unit}"),
+        ("gte", rf"(-?\d+){unit}\s+or\s+more\b"),
+        ("gt", rf"\bmore\s+than\s+(-?\d+){unit}"),
+        ("lt", rf"\bless\s+than\s+(-?\d+){unit}"),
+    ]
+    best_match: tuple[int, str, re.Match[str]] | None = None
+    for op_name, pat in boundary_specs:
+        for m in re.finditer(pat, s, re.I):
+            prefix_before = s[: m.start()]
+            if re.search(r"\bwhose\s+(?:event\.)?amount\s+(?:(?:is|was)\s+)?$", prefix_before, re.I):
+                continue
+            if best_match is None or m.start() > best_match[0]:
+                best_match = (m.start(), op_name, m)
+    if best_match is not None:
+        _, op_name, m = best_match
+        val = int(m.group(1))
+        subj = s[: m.start()] + " " + s[m.end() :]
+        return {"fact": _match_fact_keyword(subj), "op": op_name, "value": val}
 
     # 6. neq: "is not equal to ..." / "is something other than ..."
     m_neq = re.search(r"\b(?:is|are)\s+(?:not\s+equal\s+to|something\s+other\s+than)\s+(.+)$", s, re.I)
